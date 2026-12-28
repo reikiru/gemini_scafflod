@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gemini 手脚架：文件桥守护进程。
+"""Gemini 手脚架：文件桥守护进程（跨平台：macOS / Linux / Windows）。
 
 在沙盒之外执行真正需要联网或宿主机环境的命令。沙盒里的 gx 只做两件事：
 往 var/queue 写一个请求文件，从 var/done 读回结果文件。
@@ -10,19 +10,40 @@
   3. 每条请求都写审计日志 var/log/bridge.log。
   4. 仅允许透传安全的环境变量，拒绝可劫持加载器或解释器的变量。
 
-Python 3.9 兼容（launchd 里用 /usr/bin/python3 拉起）。
+Python 3.9 兼容（零第三方依赖）。
 """
 
-import fcntl
 import json
+import locale
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
+
+def _decode_output(data):
+    """优先按 UTF-8 解码，Windows 原生命令输出非 UTF-8（如 CP936/GBK）时回退系统代码页。"""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if IS_WINDOWS:
+            enc = locale.getpreferredencoding(False) or "mbcs"
+            return data.decode(enc, "replace")
+        return data.decode("utf-8", "replace")
+
 
 ROOT = Path(os.environ.get("GX_ROOT") or Path(__file__).resolve().parent.parent)
 VAR = ROOT / "var"
@@ -32,6 +53,7 @@ JOBS = VAR / "jobs"
 LOGDIR = VAR / "log"
 LOG = LOGDIR / "bridge.log"
 PIDFILE = VAR / "bridge.pid"
+LOCKFILE = VAR / "bridge.lock"
 ALLOWLIST = ROOT / "bridge" / "allowlist.conf"
 ENV_CONF = ROOT / "bridge" / "env.conf"
 
@@ -45,8 +67,12 @@ BLOCKED_ENV_EXACT = {
     "PATH", "HOME", "SHELL", "USER", "LOGNAME", "IFS",
     "ENV", "BASH_ENV", "CDPATH", "GLOBIGNORE", "PROMPT_COMMAND",
     "ZDOTDIR", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT",
+    # Windows 关键执行与系统路径变量
+    "COMSPEC", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "SYSTEMROOT", "WINDIR", "PSMODULEPATH",
 }
 BLOCKED_ENV_PREFIXES = ("LD_", "DYLD_", "PYTHON", "BASH_FUNC_")
+WINDOWS_EXE_EXTS = (".exe", ".cmd", ".bat", ".com")
 
 _running = True
 _started_at = time.time()
@@ -72,7 +98,33 @@ def write_json_atomic(path, obj):
         json.dump(obj, f, ensure_ascii=False)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if not IS_WINDOWS or attempt == 4:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def normalize_binary_name(name):
+    base = os.path.basename(name)
+    if IS_WINDOWS:
+        lower = base.lower()
+        for ext in WINDOWS_EXE_EXTS:
+            if lower.endswith(ext):
+                return lower[:-len(ext)]
+        return lower
+    return base
+
+
+def _arg_matches_prefix(actual, expected):
+    if actual == expected:
+        return True
+    if IS_WINDOWS and any(sep in expected for sep in ("\\", "/", ":")):
+        return os.path.normcase(os.path.normpath(actual)) == os.path.normcase(os.path.normpath(expected))
+    return False
 
 
 def load_rules():
@@ -93,15 +145,17 @@ def load_rules():
 
 
 def check_allowed(argv, rules):
-    binary = os.path.basename(argv[0])
+    binary = normalize_binary_name(argv[0])
     for name, prefix in rules:
-        if os.path.basename(name) != binary:
+        if normalize_binary_name(name) != binary:
             continue
         if not prefix:
             return True, ""
-        if len(argv) >= 1 + len(prefix) and argv[1:1 + len(prefix)] == prefix:
+        if len(argv) >= 1 + len(prefix) and all(
+            _arg_matches_prefix(argv[1 + i], prefix[i]) for i in range(len(prefix))
+        ):
             return True, ""
-    return False, "%s 不在白名单内，或前缀参数不匹配" % binary
+    return False, "%s 不在白名单内，或前缀参数不匹配" % os.path.basename(argv[0])
 
 
 def validate_env_overrides(raw_env):
@@ -150,11 +204,36 @@ def load_host_env():
 def build_exec_env(env_overrides):
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
-    env.setdefault("LANG", "en_US.UTF-8")
-    env.setdefault("LC_ALL", "en_US.UTF-8")
+    if IS_WINDOWS:
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+    else:
+        env.setdefault("LANG", "en_US.UTF-8")
+        env.setdefault("LC_ALL", "en_US.UTF-8")
     env.update(load_host_env())
     env.update(env_overrides)
     return env
+
+
+def resolve_argv(argv, env):
+    """在 Windows 上通过 PATH 解析 .exe/.cmd/.bat，避免依赖 shell=True。"""
+    if not IS_WINDOWS or not argv:
+        return argv
+    cmd = argv[0]
+    if os.path.isfile(cmd):
+        return argv
+    resolved = shutil.which(cmd, path=env.get("PATH"))
+    if resolved:
+        return [resolved] + list(argv[1:])
+    return argv
+
+
+def popen_platform_kwargs():
+    if IS_WINDOWS:
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
 
 
 def resolve_cwd(raw_cwd):
@@ -185,6 +264,27 @@ def reap_jobs():
 
 
 def terminate_process_group(proc, wait_sec=2.0):
+    if IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=wait_sec)
+        except Exception:
+            pass
+        return
+
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
     except Exception:
@@ -243,7 +343,7 @@ def handle_jobs(req_id):
 def handle_kill_job(req_id, req):
     reap_jobs()
     job_id = str(req.get("job_id") or "").strip()
-    if not job_id or "/" in job_id or ".." in job_id:
+    if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id:
         write_json_atomic(DONE / (req_id + ".json"), {"id": req_id, "exit": 2, "error": "非法 job_id"})
         return
 
@@ -290,24 +390,30 @@ def handle_bg(req_id, req, argv, env_overrides):
     log_path = JOBS / (job_id + ".log")
     cwd = resolve_cwd(req.get("cwd"))
     env = build_exec_env(env_overrides)
+    exec_argv = resolve_argv(argv, env)
 
+    log_fh = None
     try:
         log_fh = log_path.open("ab")
         proc = subprocess.Popen(
-            argv,
+            exec_argv,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **popen_platform_kwargs(),
         )
     except FileNotFoundError:
+        if log_fh is not None:
+            log_fh.close()
         log("FAIL %s %s  (找不到可执行文件)" % (req_id, json.dumps(argv, ensure_ascii=False)))
         write_json_atomic(DONE / (req_id + ".json"),
                           {"id": req_id, "exit": 127, "error": "找不到可执行文件: %s" % argv[0]})
         return
     except Exception as e:
+        if log_fh is not None:
+            log_fh.close()
         write_json_atomic(DONE / (req_id + ".json"),
                           {"id": req_id, "exit": 98, "error": "后台启动失败: %s" % e})
         return
@@ -335,10 +441,24 @@ def handle_bg(req_id, req, argv, env_overrides):
     })
 
 
+def read_json_retry(path, retries=12, delay=0.02):
+    """Windows 下刚 os.replace 落盘的文件可能被系统/杀毒短暂占用，做轻量重试。"""
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (PermissionError, OSError, ValueError) as e:
+            last_err = e
+            if not IS_WINDOWS or attempt == retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+    raise last_err
+
+
 def handle(req_path):
     req_id = req_path.stem
     try:
-        req = json.loads(req_path.read_text(encoding="utf-8"))
+        req = read_json_retry(req_path)
     except Exception as e:
         write_json_atomic(DONE / (req_id + ".json"),
                           {"id": req_id, "exit": 99, "error": "请求文件解析失败: %s" % e})
@@ -402,16 +522,17 @@ def handle(req_path):
     out_file = req.get("stdout_file")
     started = time.time()
     env = build_exec_env(env_overrides)
+    exec_argv = resolve_argv(argv, env)
 
     try:
         proc = subprocess.Popen(
-            argv,
+            exec_argv,
             cwd=cwd,
             env=env,
             stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
+            **popen_platform_kwargs(),
         )
     except FileNotFoundError:
         log("FAIL %s %s  (找不到可执行文件)" % (req_id, json.dumps(argv, ensure_ascii=False)))
@@ -430,11 +551,11 @@ def handle(req_path):
         out, err = proc.communicate(input=stdin_data, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
+        terminate_process_group(proc, wait_sec=2.0)
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            out, err = proc.communicate(timeout=2.0)
         except Exception:
-            proc.kill()
-        out, err = proc.communicate()
+            out, err = b"", b""
 
     elapsed = int((time.time() - started) * 1000)
     resp = {
@@ -456,12 +577,12 @@ def handle(req_path):
         except Exception as e:
             resp["error"] = "写文件失败: %s" % e
     else:
-        text = out.decode("utf-8", "replace")
+        text = _decode_output(out)
         if len(text) > MAX_CAPTURE:
             text = text[:MAX_CAPTURE] + "\n[输出超过 2MB，已截断]"
         resp["stdout"] = text
 
-    err_text = err.decode("utf-8", "replace")
+    err_text = _decode_output(err)
     if err_text:
         resp["stderr"] = err_text[:MAX_CAPTURE]
 
@@ -495,21 +616,48 @@ def sweep():
                 pass
 
 
+def acquire_instance_lock():
+    """独占锁保证单实例运行；独立于 bridge.pid，避免 Windows 强制锁导致 pid 文件不可读。"""
+    lock_fh = LOCKFILE.open("a+b")
+    lock_fh.seek(0, os.SEEK_END)
+    if lock_fh.tell() == 0:
+        lock_fh.write(b"\x00")
+        lock_fh.flush()
+    lock_fh.seek(0)
+    try:
+        if IS_WINDOWS:
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_fh.close()
+        return None
+    return lock_fh
+
+
+def _ensure_tools_on_path():
+    tools_dir = str(ROOT / "tools")
+    current = os.environ.get("PATH", "")
+    parts = current.split(os.pathsep) if current else []
+    norm = os.path.normcase(os.path.normpath(tools_dir))
+    if not any(os.path.normcase(os.path.normpath(p)) == norm for p in parts if p):
+        os.environ["PATH"] = tools_dir + (os.pathsep + current if current else "")
+
+
 def main():
     global _started_at
     _started_at = time.time()
+    _ensure_tools_on_path()
 
     for d in (QUEUE, DONE, JOBS, LOGDIR):
         d.mkdir(parents=True, exist_ok=True)
 
-    lock = PIDFILE.open("w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    lock = acquire_instance_lock()
+    if lock is None:
         print("已在运行，退出", file=sys.stderr)
         return 0
-    lock.write(str(os.getpid()))
-    lock.flush()
+
+    PIDFILE.write_text(str(os.getpid()), encoding="utf-8")
 
     def stop(_signum, _frame):
         global _running
@@ -517,6 +665,8 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, stop)
 
     log("=== bridge 启动 pid=%d root=%s" % (os.getpid(), ROOT))
     last_sweep = 0.0
@@ -550,6 +700,10 @@ def main():
     _active_jobs.clear()
 
     log("=== bridge 退出 pid=%d" % os.getpid())
+    try:
+        lock.close()
+    except Exception:
+        pass
     return 0
 
 

@@ -4,17 +4,17 @@ import json
 import time
 import unittest
 
-from test_bridge import BridgeTestCase
+from test_bridge import BridgeTestCase, mock_argv, mock_rule
 
 
 class TestBackgroundJobs(BridgeTestCase):
     ALLOWLIST = "\n".join([
-        "echo|hello",
-        "sleep",
+        mock_rule("echo", "hello"),
+        mock_rule("sleep"),
     ]) + "\n"
 
     def test_bg_start_list_and_kill(self):
-        start = self.run_gx("bg", "--json", "--", "sleep", "30")
+        start = self.run_gx("bg", "--json", "--", *mock_argv("sleep", "30"))
         self.assertEqual(start.returncode, 0, msg=start.stderr)
         info = json.loads(start.stdout)
         job_id = info["job_id"]
@@ -37,7 +37,7 @@ class TestBackgroundJobs(BridgeTestCase):
         self.assertIn(matched_after[0]["status"], ("killed", "exited"))
 
     def test_bg_short_command_captures_output_and_exits(self):
-        start = self.run_gx("bg", "--json", "--", "echo", "hello", "bg_output")
+        start = self.run_gx("bg", "--json", "--", *mock_argv("echo", "hello", "bg_output"))
         self.assertEqual(start.returncode, 0, msg=start.stderr)
         job_id = json.loads(start.stdout)["job_id"]
 
@@ -60,7 +60,7 @@ class TestBackgroundJobs(BridgeTestCase):
         self.assertIn("hello bg_output", tail_res.stdout)
 
     def test_bg_respects_allowlist(self):
-        res = self.run_gx("bg", "ls", "-la")
+        res = self.run_gx("bg", "unlisted_tool_xyz", "-la")
         self.assertEqual(res.returncode, 126)
         self.assertIn("被白名单拒绝", res.stderr)
 
