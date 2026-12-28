@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gemini 手脚架：沙盒内通用文件桥客户端。
+"""Gemini 手脚架：沙盒内通用文件桥客户端（跨平台：macOS / Linux / Windows）。
 
 只做文件读写：写请求到 var/queue，等 var/done 里的回复。
 不建立任何网络连接，因此不会触发 Gemini 的网络访问批准。
@@ -14,6 +14,10 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    import ctypes
 
 ROOT = Path(os.environ.get("GX_ROOT") or Path(__file__).resolve().parent.parent)
 VAR = ROOT / "var"
@@ -33,7 +37,7 @@ HELP_TEXT = """gx — Gemini 沙盒外通用命令桥客户端
   gx bg [--json] [-e K=V] [--] <命令> ...  后台启动长任务，立即返回 job_id
   gx jobs [--json]                         查看后台任务列表与状态
   gx tail <job_id> [-n 行数]               查看后台任务输出日志（默认 40 行）
-  gx kill <job_id>                         终止指定后台任务（按进程组）
+  gx kill <job_id>                         终止指定后台任务（按进程组/进程树）
   gx ping [--json]                         端到端探活，返回宿主机 pid、HOME、PATH
   gx status                                查看本地 pid 文件、队列深度与白名单路径
   gx log [-n 行数]                         查看审计日志（默认最近 40 行）
@@ -44,6 +48,43 @@ HELP_TEXT = """gx — Gemini 沙盒外通用命令桥客户端
   -e, --env <KEY=VAL>        向目标命令透传安全环境变量（可重复）
   -h, --help                 显示此帮助
 """
+
+
+def _configure_stdio():
+    if IS_WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+
+
+def is_pid_alive(pid):
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) 表示进程存在但无权查询
+            return ctypes.get_last_error() == 5 or kernel32.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
 
 
 def parse_args(argv):
@@ -97,7 +138,14 @@ def submit_req(req, wait_timeout):
         json.dump(req, f, ensure_ascii=False)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if not IS_WINDOWS or attempt == 4:
+                raise
+            time.sleep(0.01 * (attempt + 1))
 
     resp_path = DONE / (req_id + ".json")
     deadline = time.time() + wait_timeout
@@ -106,7 +154,7 @@ def submit_req(req, wait_timeout):
             for _ in range(20):
                 try:
                     return json.loads(resp_path.read_text(encoding="utf-8"))
-                except ValueError:
+                except (ValueError, PermissionError, OSError):
                     time.sleep(0.05)
             return {"exit": 98, "error": "回复文件损坏"}
         time.sleep(0.05)
@@ -250,7 +298,7 @@ def cmd_tail(argv):
         print("用法: gx tail <job_id> [-n 行数]", file=sys.stderr)
         return 2
     job_id = argv[0]
-    if "/" in job_id or ".." in job_id:
+    if "/" in job_id or "\\" in job_id or ".." in job_id:
         print("非法 job_id", file=sys.stderr)
         return 2
     lines = 40
@@ -282,16 +330,12 @@ def local_status():
     pidfile = VAR / "bridge.pid"
     print("项目: %s" % ROOT)
     if pidfile.exists():
-        pid = pidfile.read_text().strip()
-        alive = False
+        pid_str = pidfile.read_text(encoding="utf-8", errors="replace").strip()
         try:
-            os.kill(int(pid), 0)
-            alive = True
-        except PermissionError:
-            alive = True
+            alive = is_pid_alive(int(pid_str))
         except Exception:
             alive = False
-        print("守护进程: pid=%s %s" % (pid, "在跑" if alive else "已退出（pid 文件残留）"))
+        print("守护进程: pid=%s %s" % (pid_str, "在跑" if alive else "已退出（pid 文件残留）"))
     else:
         print("守护进程: 没在跑")
     q = len(list(QUEUE.glob("*.json"))) if QUEUE.is_dir() else 0
@@ -313,6 +357,7 @@ def local_log(argv):
 
 
 def main():
+    _configure_stdio()
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP_TEXT)

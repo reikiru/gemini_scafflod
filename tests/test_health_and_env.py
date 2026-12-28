@@ -3,11 +3,11 @@
 import json
 import unittest
 
-from test_bridge import BridgeTestCase
+from test_bridge import BridgeTestCase, mock_argv, mock_rule
 
 
 class TestHealthAndEnv(BridgeTestCase):
-    ALLOWLIST = "env\n"
+    ALLOWLIST = mock_rule("env") + "\n"
 
     def test_ping_human_readable(self):
         res = self.run_gx("ping")
@@ -28,7 +28,7 @@ class TestHealthAndEnv(BridgeTestCase):
         self.assertGreaterEqual(data["uptime_sec"], 0)
 
     def test_safe_env_passthrough(self):
-        res = self.run_gx("--env", "MY_TEST_KEY=hello_42", "-e", "SECOND_KEY=ok", "--", "env")
+        res = self.run_gx("--env", "MY_TEST_KEY=hello_42", "-e", "SECOND_KEY=ok", "--", *mock_argv("env"))
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("MY_TEST_KEY=hello_42", res.stdout)
         self.assertIn("SECOND_KEY=ok", res.stdout)
@@ -40,13 +40,15 @@ class TestHealthAndEnv(BridgeTestCase):
             "LD_PRELOAD=/tmp/evil.so",
             "PYTHONPATH=/tmp/evil",
             "BASH_ENV=/tmp/evil.sh",
+            "COMSPEC=C:\\evil.exe",
+            "PATHEXT=.EXE;.EVIL",
         ):
-            res = self.run_gx("--env", bad, "--", "env")
+            res = self.run_gx("--env", bad, "--", *mock_argv("env"))
             self.assertNotEqual(res.returncode, 0, msg=f"should reject {bad}")
             self.assertIn("拒绝", res.stderr)
 
     def test_invalid_env_format_rejected(self):
-        res = self.run_gx("--env", "NO_EQUALS_SIGN", "--", "env")
+        res = self.run_gx("--env", "NO_EQUALS_SIGN", "--", *mock_argv("env"))
         self.assertEqual(res.returncode, 2)
 
 

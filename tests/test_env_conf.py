@@ -3,11 +3,11 @@
 import json
 import unittest
 
-from test_bridge import BridgeTestCase
+from test_bridge import BridgeTestCase, mock_argv, mock_rule
 
 
 class TestEnvConf(BridgeTestCase):
-    ALLOWLIST = "env\n"
+    ALLOWLIST = mock_rule("env") + "\n"
 
     def test_env_conf_injected_and_hot_reloaded(self):
         env_conf = self.root / "bridge" / "env.conf"
@@ -22,7 +22,7 @@ class TestEnvConf(BridgeTestCase):
             encoding="utf-8",
         )
 
-        res = self.run_gx("env")
+        res = self.run_gx(*mock_argv("env"))
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("TEST_SECRET_A=alpha_123", res.stdout)
         self.assertIn("TEST_SECRET_B=beta 456", res.stdout)
@@ -30,7 +30,7 @@ class TestEnvConf(BridgeTestCase):
 
         # Hot-reload without restarting daemon
         env_conf.write_text("TEST_SECRET_A=updated_999\n", encoding="utf-8")
-        res2 = self.run_gx("env")
+        res2 = self.run_gx(*mock_argv("env"))
         self.assertEqual(res2.returncode, 0, msg=res2.stderr)
         self.assertIn("TEST_SECRET_A=updated_999", res2.stdout)
 
